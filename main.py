@@ -235,10 +235,16 @@ class Bot:
             caps.get("max_order_bps_of_real_reserve"), self.max_order_bps)
         self.max_orders_per_batch = to_int(
             caps.get("max_orders_per_batch"), self.max_orders_per_batch)
+        # Robustness: never let malformed caps widen risk or go negative;
+        # clamping only ever tightens (or floors at zero), so stated caps
+        # and the probe guardrail pacing remain respected.
+        self.max_open_positions = max(0, min(self.max_open_positions, 20))
+        self.max_order_bps = max(0, min(self.max_order_bps, 10_000))
+        self.max_orders_per_batch = max(0, min(self.max_orders_per_batch, 64))
         capital = msg.get("capital") or {}
         if capital.get("lamports") is not None:
-            self.cash_lamports = to_int(capital.get("lamports"),
-                                        self.cash_lamports)
+            self.cash_lamports = max(0, to_int(capital.get("lamports"),
+                                               self.cash_lamports))
 
     def on_event(self, ev, batch_slot):
         mint = ev.get("mint")
@@ -472,6 +478,13 @@ class Bot:
                 if price < coin.peak_price * 0.70:
                     continue  # already rolling over
             stake = min(STRATEGY_STAKE, self.order_cap_lamports(coin))
+            # Risk-scale (deterministic): trim size when one buyer still
+            # accounts for a large share, or inflow is thin vs. reserves,
+            # instead of taking full size on weaker momentum.
+            if coin.max_buyer_share() > 0.45:
+                stake = stake * 3 // 4
+            if coin.recent_net_inflow(slot) * 20 < coin.real_quote:
+                stake = stake * 3 // 4
             if stake < STRATEGY_MIN_STAKE:
                 continue
             score = (
